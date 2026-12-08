@@ -316,6 +316,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--segment", choices=["EQ_DELIVERY", "EQ_INTRADAY", "FNO_FUT", "FNO_OPT"], default="EQ_DELIVERY", help="Trading segment")
     p.add_argument("--timeframe", "-t", default="1d", choices=list(tv_indicators.TIMEFRAME_SUFFIXES.keys()), help="Timeframe (15m, 1h, 1d, 1w)")
     p.add_argument("--indicators", "-i", nargs="*", default=None, help="Specific indicators to calculate (or all)")
+    p.add_argument("--strategy", choices=["technical", "smc"], default="technical", help="Strategy engine: 'technical' or 'smc' (LuxAlgo Smart Money Concepts)")
     p.add_argument("--filter", choices=["BUY", "SELL", "ALL"], default="ALL", help="Filter by stance")
     p.add_argument("--json", action="store_true", help="Output JSON format")
     return p
@@ -330,6 +331,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         symbols = BUILTIN_NIFTY50[:10]  # Default to top 10 Nifty stocks
 
     filter_s = None if args.filter == "ALL" else args.filter
+
+    if args.strategy == "smc":
+        import nse_smc
+        tf = "30m" if args.timeframe == "1d" else args.timeframe
+        smc_res = nse_smc.scan_smc_watchlist(
+            symbols=symbols,
+            timeframe=tf,
+            mode="present",
+            confluence=True,
+            filter_stance=filter_s,
+        )
+        if args.json:
+            import json
+            print(json.dumps(smc_res, indent=2))
+        return 0
     opps = scan_watchlist_opportunities(
         symbols=symbols,
         segment=args.segment,

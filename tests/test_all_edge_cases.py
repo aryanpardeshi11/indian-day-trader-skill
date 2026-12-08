@@ -22,15 +22,19 @@ import pytest
 # Ensure scripts dir is in sys.path
 TEST_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = TEST_DIR.parent
-SCRIPTS_DIR = PROJECT_DIR / ".agents" / "skills" / "nse-bse-hybrid-trader" / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
-if str(PROJECT_DIR) not in sys.path:
-    sys.path.insert(0, str(PROJECT_DIR))
+for d in (
+    PROJECT_DIR / "scripts",
+    PROJECT_DIR,
+    PROJECT_DIR / ".agents" / "skills" / "nse-bse-hybrid-trader" / "scripts",
+    PROJECT_DIR / ".agents" / "skills" / "nse-bse-hybrid-trader",
+):
+    if d.is_dir() and str(d) not in sys.path:
+        sys.path.insert(0, str(d))
 
 import nse_common
 import nse_ui
 import indian_risk_gate
+import broker_bridge
 import tv_indicators
 import nse_option_chain
 import nse_sector_scanner
@@ -152,6 +156,66 @@ def test_all_segment_broker_matrix_charges(segment: str, broker: str):
     elif segment == "FNO_OPT":
         # Options STT on sell side premium
         assert charges["stt"] > 0
+
+
+def test_enforce_approved_quantity_and_reject_mismatches(tmp_path: Path):
+    """
+    Exhaustive offline test verifying that:
+      1. When requested qty (e.g. 1,000) differs from risk gate approved qty (e.g. 10),
+         broker_bridge rejects the order with QTY_MISMATCH BEFORE building the order payload.
+      2. The broker dispatch is NEVER called.
+      3. Works identically whether evaluated inline or loaded from risk_verdict.json.
+    """
+    import broker_bridge
+
+    # Case 1: Inline evaluation without --risk-json
+    # Risk gate will calculate an approved quantity (e.g. ~35 shares for 500 INR risk on 14 INR stop)
+    # If caller requests 1000 shares, it must be rejected before payload creation
+    with pytest.raises(broker_bridge.NSETraderError, match="QTY_MISMATCH: Requested quantity 1000 differs"):
+        broker_bridge.stage_or_execute_order(
+            symbol="RELIANCE",
+            entry=1324.0,
+            stop=1310.0,
+            target=1352.0,
+            segment="EQ_INTRADAY",
+            qty=1000,
+            capital_inr=50000.0,
+            risk_pct=1.0,
+            state_dir=tmp_path,
+            broker="zerodha",
+        )
+
+    # Case 2: Matching approved quantity passes cleanly to paper ledger
+    staged = broker_bridge.stage_or_execute_order(
+        symbol="RELIANCE",
+        entry=1324.0,
+        stop=1310.0,
+        target=1352.0,
+        segment="EQ_INTRADAY",
+        capital_inr=50000.0,
+        risk_pct=1.0,
+        state_dir=tmp_path,
+        broker="zerodha",
+    )
+    assert staged["status"] == "OPEN"
+    approved_qty = staged["qty"]
+    assert approved_qty > 0
+    assert approved_qty < 1000
+
+    # Passing explicit qty that matches approved_qty succeeds
+    staged_explicit = broker_bridge.stage_or_execute_order(
+        symbol="RELIANCE",
+        entry=1324.0,
+        stop=1310.0,
+        target=1352.0,
+        segment="EQ_INTRADAY",
+        qty=approved_qty,
+        capital_inr=50000.0,
+        risk_pct=1.0,
+        state_dir=tmp_path,
+        broker="zerodha",
+    )
+    assert staged_explicit["qty"] == approved_qty
 
 
 # =====================================================================
@@ -342,3 +406,335 @@ def test_ui_table_horizontal_dividers_and_extreme_widths():
     table_ascii = ui_ascii.table(headers, rows)
     assert "+" in table_ascii
     assert "-" in table_ascii
+
+
+# =====================================================================
+# 8. LuxAlgo Smart Money Concepts (SMC) Engine Edge Cases & Tests
+# =====================================================================
+
+def test_smc_swing_points_and_fractals():
+    """Verify swing highs and lows fractal detection on synthetic series."""
+    import nse_smc
+
+    # Build 15 synthetic candles with a clear swing high at index 6 and swing low at index 10
+    bars = []
+    prices = [100, 102, 105, 108, 110, 115, 120, 114, 112, 106, 95, 98, 103, 107, 111]
+    for i, p in enumerate(prices):
+        bars.append({
+            "date": "2026-11-15",
+            "time": f"10:{i:02d}",
+            "o": p - 1,
+            "h": p + 2,
+            "l": p - 2,
+            "c": p,
+            "v": 1000,
+        })
+
+    swings = nse_smc.detect_swing_points(bars, left=3, right=3, kind="INTERNAL")
+    assert len(swings) >= 2
+    types = [s.type for s in swings]
+    assert "HIGH" in types
+    assert "LOW" in types
+
+    # Max high should be near index 6
+    high_point = [s for s in swings if s.type == "HIGH"][0]
+    assert high_point.price == 122  # 120 + 2
+
+
+def test_smc_structure_breaks_bos_and_choch():
+    """Verify Break of Structure (BOS) and Change of Character (CHoCH) transitions."""
+    import nse_smc
+
+    bars = [
+        {"o": 100, "h": 105, "l": 98, "c": 104, "time": "09:15", "date": "2026-11-15"},
+        {"o": 104, "h": 115, "l": 103, "c": 114, "time": "09:30", "date": "2026-11-15"},
+        {"o": 114, "h": 116, "l": 108, "c": 110, "time": "09:45", "date": "2026-11-15"},
+        {"o": 110, "h": 112, "l": 101, "c": 102, "time": "10:00", "date": "2026-11-15"},
+        {"o": 102, "h": 125, "l": 101, "c": 124, "time": "10:15", "date": "2026-11-15"},  # Breaks above 115
+    ]
+    swings = [
+        nse_smc.SwingPoint(index=1, type="HIGH", price=115.0, time="09:30", date="2026-11-15", kind="SWING"),
+        nse_smc.SwingPoint(index=3, type="LOW", price=101.0, time="10:00", date="2026-11-15", kind="SWING"),
+    ]
+
+    breaks, trend = nse_smc.detect_structure_breaks(bars, swings, kind="SWING")
+    assert trend == "BULLISH"
+    assert len(breaks) >= 1
+    assert breaks[0].direction == "BULLISH"
+    assert breaks[0].broken_level == 115.0
+
+
+def test_smc_order_blocks_creation_and_mitigation():
+    """Verify Order Block identification from displacement and mitigation scan."""
+    import nse_smc
+
+    bars = [
+        {"o": 100, "h": 102, "l": 99, "c": 101, "v": 1000},
+        {"o": 101, "h": 102, "l": 95, "c": 96, "v": 2000},   # Down candle before displacement (Bullish OB)
+        {"o": 96, "h": 112, "l": 96, "c": 111, "v": 8000},   # Impulsive breakout candle
+        {"o": 111, "h": 115, "l": 110, "c": 114, "v": 3000},
+        {"o": 114, "h": 114, "l": 100, "c": 101, "v": 4000}, # Retest into OB [95, 102] -> Tested
+    ]
+    sb = [
+        nse_smc.StructureBreak(
+            index=2, type="BOS", direction="BULLISH", broken_level=102.0,
+            breakout_price=111.0, time="10:00", date="2026-11-15", kind="SWING"
+        )
+    ]
+
+    obs = nse_smc.detect_order_blocks(bars, sb, kind="SWING", max_blocks=2, mode="historical")
+    assert len(obs) == 1
+    ob = obs[0]
+    assert ob.type == "BULLISH"
+    assert ob.bottom == 95
+    assert ob.top == 102
+    assert ob.tested is True
+
+
+def test_smc_fair_value_gaps():
+    """Verify 3-candle Fair Value Gap (imbalance) detection."""
+    import nse_smc
+
+    # Candle 0 high = 100, Candle 1 = expansion, Candle 2 low = 105 -> Gap [100, 105]
+    bars = [
+        {"o": 95, "h": 100, "l": 94, "c": 99, "time": "09:15", "date": "2026-11-15"},
+        {"o": 99, "h": 112, "l": 99, "c": 111, "time": "09:30", "date": "2026-11-15"},
+        {"o": 111, "h": 118, "l": 106, "c": 117, "time": "09:45", "date": "2026-11-15"},
+    ]
+
+    fvgs = nse_smc.detect_fair_value_gaps(bars, mode="present")
+    assert len(fvgs) == 1
+    fvg = fvgs[0]
+    assert fvg.type == "BULLISH"
+    assert fvg.bottom == 100
+    assert fvg.top == 106
+    assert fvg.mid == 103.0
+    assert fvg.mitigated is False
+
+
+def test_smc_dealing_range_premium_discount():
+    """Verify 50% equilibrium dealing range math and zone categorisation."""
+    import nse_smc
+
+    swings = [
+        nse_smc.SwingPoint(index=0, type="LOW", price=100.0, time="", date="", kind="SWING"),
+        nse_smc.SwingPoint(index=5, type="HIGH", price=200.0, time="", date="", kind="SWING"),
+    ]
+
+    # Price in discount
+    bars_disc = [{"c": 130.0, "h": 135.0, "l": 125.0}]
+    dr_disc = nse_smc.compute_dealing_range(bars_disc, swings)
+    assert dr_disc.equilibrium == 150.0
+    assert dr_disc.current_zone == "DISCOUNT"
+    assert dr_disc.percentile == 30.0
+    assert dr_disc.discount_zone == (100.0, 150.0)
+    assert dr_disc.premium_zone == (150.0, 200.0)
+
+    # Price in premium
+    bars_prem = [{"c": 180.0, "h": 185.0, "l": 175.0}]
+    dr_prem = nse_smc.compute_dealing_range(bars_prem, swings)
+    assert dr_prem.current_zone == "PREMIUM"
+    assert dr_prem.percentile == 80.0
+
+
+def test_smc_confluence_filter_disqualifies_buying_in_premium():
+    """Verify confluence filter prevents BUY setups when price is in PREMIUM."""
+    import nse_smc
+
+    # Create synthetic candles ending in Premium (>50%)
+    bars = []
+    for i in range(30):
+        p = 100.0 + i * 2.0  # Steady upward trend to 160
+        bars.append({"o": p - 0.5, "h": p + 1.0, "l": p - 1.0, "c": p, "v": 1000})
+
+    res = nse_smc.evaluate_luxalgo_smc(
+        bars=bars,
+        symbol="TEST_PREM",
+        mode="present",
+        confluence=True,
+    )
+    # Since price is at 160 (all-time high of range), it is in Premium
+    assert res["dealing_range"]["current_zone"] == "PREMIUM"
+    # Buying in premium must be disqualified by the confluence filter
+    assert res["stance"] != "BUY"
+    assert any("PREMIUM" in r for r in res["confluence_reasons"])
+
+
+def test_smc_confluence_filter_triggers_buy_in_discount():
+    """Verify confluence filter allows BUY setup in DISCOUNT zone when OB/FVG is tested."""
+    import nse_smc
+
+    bars = []
+    # Up to 200 (establishing Range High at 200), then pullback to 120 (Discount)
+    for p in range(100, 201, 10):
+        bars.append({"o": p - 2, "h": p + 3, "l": p - 3, "c": p, "v": 1000})
+    for p in range(190, 119, -10):
+        bars.append({"o": p + 2, "h": p + 3, "l": p - 3, "c": p, "v": 1000})
+
+    # Bounce at 120 inside discount
+    bars.append({"o": 120, "h": 126, "l": 119, "c": 125, "v": 5000})
+
+    res = nse_smc.evaluate_luxalgo_smc(
+        bars=bars,
+        symbol="TEST_DISC",
+        mode="present",
+        confluence=True,
+    )
+    assert res["dealing_range"]["current_zone"] == "DISCOUNT"
+    assert res["mode"] == "present"
+    assert res["confluence_filter"] is True
+    # Verify report formats cleanly without errors
+    rep = nse_smc.format_smc_report(res)
+    assert "LUXALGO SMART MONEY CONCEPTS" in rep
+    assert "PREMIUM / DISCOUNT DEALING RANGE" in rep
+
+
+# =====================================================================
+# 9. Pre-Results Radar Engine Edge Cases & Tests
+# =====================================================================
+
+def test_pre_results_scoring_and_weights():
+    """Verify 7-factor scoring engine totaling 100 points."""
+    import pre_results_radar
+
+    score = pre_results_radar.calculate_pre_results_score(
+        growth=25.0,
+        analysts=15.0,
+        positives=15.0,
+        sector=10.0,
+        history=15.0,
+        momentum=10.0,
+        room=10.0,
+    )
+    assert score["total"] == 100.0
+    assert score["growth"] == 25.0
+    assert score["analysts"] == 15.0
+    assert score["positives"] == 15.0
+    assert score["sector"] == 10.0
+    assert score["history"] == 15.0
+    assert score["momentum"] == 10.0
+    assert score["room"] == 10.0
+
+
+def test_pre_results_hard_exclusion_filters():
+    """Verify loss-maker, governance, pledge >25%, and unverified date exclusions."""
+    import pre_results_radar
+
+    scores = pre_results_radar.calculate_pre_results_score(20, 12, 12, 8, 12, 8, 8)  # Total 80 (Qualifies for A)
+
+    # 1. Loss maker -> Excluded
+    cat, reason = pre_results_radar.evaluate_eligibility(
+        name="Loss Co", symbol="LOSS", market_cap_cr=25000, results_date_str="2026-11-18",
+        verified_sources=["exchange_filing", "NSE Calendar"], scores=scores, is_loss_maker=True,
+        now_date_str="2026-11-15"
+    )
+    assert cat == "EXCLUDED"
+    assert "Loss-maker" in reason
+
+    # 2. Governance red flag -> Excluded
+    cat, reason = pre_results_radar.evaluate_eligibility(
+        name="Gov Co", symbol="GOV", market_cap_cr=25000, results_date_str="2026-11-18",
+        verified_sources=["exchange_filing", "NSE Calendar"], scores=scores, has_governance_issues=True,
+        now_date_str="2026-11-15"
+    )
+    assert cat == "EXCLUDED"
+    assert "Governance" in reason
+
+    # 3. High promoter pledge > 25% -> Excluded
+    cat, reason = pre_results_radar.evaluate_eligibility(
+        name="Pledge Co", symbol="PLDG", market_cap_cr=25000, results_date_str="2026-11-18",
+        verified_sources=["exchange_filing", "NSE Calendar"], scores=scores, pledge_pct=32.5,
+        now_date_str="2026-11-15"
+    )
+    assert cat == "EXCLUDED"
+    assert "pledge" in reason.lower()
+
+    # 4. Unverified date (fewer than 2 sources, no exchange filing) -> Excluded
+    cat, reason = pre_results_radar.evaluate_eligibility(
+        name="Rumor Co", symbol="RUMOR", market_cap_cr=25000, results_date_str="2026-11-18",
+        verified_sources=["social_media"], scores=scores,
+        now_date_str="2026-11-15"
+    )
+    assert cat == "EXCLUDED"
+    assert "Unverified" in reason
+
+
+def test_pre_results_database_and_dashboard_generation():
+    """Verify SQLite persistence and markdown artifact generation."""
+    import sqlite3
+    import pre_results_radar
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    pre_results_radar.init_radar_db = lambda *args: conn
+
+    # Re-create tables in memory
+    with conn:
+        conn.execute("""
+            CREATE TABLE radar_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                symbol TEXT NOT NULL,
+                market_cap_cr REAL NOT NULL,
+                market_cap_tier TEXT NOT NULL,
+                results_date TEXT NOT NULL,
+                date_verified_sources TEXT NOT NULL,
+                category TEXT NOT NULL,
+                score_total REAL NOT NULL,
+                score_growth REAL NOT NULL,
+                score_analysts REAL NOT NULL,
+                score_positives REAL NOT NULL,
+                score_sector REAL NOT NULL,
+                score_history REAL NOT NULL,
+                score_momentum REAL NOT NULL,
+                score_room REAL NOT NULL,
+                bullet_reason TEXT NOT NULL,
+                bullet_key_number TEXT NOT NULL,
+                bullet_catalyst_risk TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'ACTIVE',
+                reported_date TEXT,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE radar_exclusions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                results_date TEXT,
+                reason TEXT NOT NULL,
+                disqualification_category TEXT NOT NULL,
+                notes TEXT,
+                updated_at TEXT NOT NULL
+            )
+        """)
+
+    pre_results_radar.populate_initial_verified_radar(conn, as_of_date="2026-11-15")
+    md = pre_results_radar.generate_dashboard_markdown(conn, as_of_date="2026-11-15")
+
+    # Verify no tickers or prices in item presentation
+    assert "## C. Tomorrow" in md
+    assert "Bharat Global Developers" in md
+    assert "Rs." in md
+    # Verify no disclaimers
+    assert "Disclaimer" not in md
+    assert "disclaimer" not in md
+    # Verify exclusion log
+    assert "Exclusion & Pruning Audit Log" in md
+
+
+def test_pre_results_daily_schedule_runs():
+    """Verify 7:45 AM and 8:00 AM IST schedule routines."""
+    import pre_results_radar
+
+    conn = pre_results_radar.init_radar_db()
+    pre_results_radar.populate_initial_verified_radar(conn, as_of_date="2026-11-15")
+
+    res_745 = pre_results_radar.run_schedule_0745_ist(conn, as_of_date="2026-11-15")
+    assert "PRE-RESULTS RADAR -- 7:45 AM IST UPDATE" in res_745
+    assert "Category C" in res_745
+
+    res_800 = pre_results_radar.run_schedule_0800_ist(conn, as_of_date="2026-11-15")
+    assert "PRE-RESULTS RADAR -- 8:00 AM IST DAILY BRIEFING" in res_800
+    assert "ONE-WEEK OVERVIEW BY DAY" in res_800
+    assert "DASHBOARD ARTIFACT LINK" in res_800

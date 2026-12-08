@@ -1,6 +1,6 @@
 [project]
 name = "indian-day-trader-skill"
-version = "1.1.0"
+version = "2.0.0"
 description = "AI agent skill for Indian NSE/BSE traders combining multi-timeframe technical intelligence with deterministic INR risk sizing, 2026 Indian statutory tax math, 10,000-path Monte Carlo Time Machine, and gated paper/live execution across 9 Indian brokers."
 readme = "README.md"
 license = "MIT"

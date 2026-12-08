@@ -109,6 +109,13 @@ AVAILABLE_SKILLS = [
         "desc": "Relative Strength (RS) scanner comparing NIFTY BANK, IT, AUTO, METAL against NIFTY 50 benchmark.",
         "default": False,
     },
+    {
+        "id": "smc",
+        "name": "Smart Money Concepts (LuxAlgo SMC)",
+        "script": "nse_smc.py",
+        "desc": "LuxAlgo Smart Money Concepts: 50% Equilibrium Dealing Range, 3 Internal & 2 Swing Order Blocks, FVGs & Confluence Filter.",
+        "default": True,
+    },
 ]
 
 
@@ -247,6 +254,10 @@ def execute_skill_direct(skill_num: int, symbol: str) -> None:
     elif skill_num == 11:  # Sector Heatmap
         import nse_sector_scanner
         nse_sector_scanner.main([])
+    elif skill_num == 12:  # Smart Money Concepts (LuxAlgo SMC)
+        import nse_smc
+        safe_print(ui.cyan(f"Running LuxAlgo Smart Money Concepts on {norm_symbol}..."))
+        nse_smc.main([norm_symbol, "--timeframe", "30m", "--mode", "present", "--confluence"])
 
 
 
@@ -545,6 +556,41 @@ def interactive_custom_trade_sizer() -> None:
     input("\nPress Enter to return to menu...")
 
 
+def interactive_smc_analysis() -> None:
+    """Launch Smart Money Concepts (LuxAlgo SMC) analysis or scanner interactively."""
+    ui = UI(color=None)
+    safe_print("")
+    safe_print(ui.bold(ui.yellow("── LUXALGO SMART MONEY CONCEPTS (SMC) STRATEGY & SCANNER ─────────────")))
+    safe_print("  Options:")
+    safe_print("    [1] Analyze Single Stock / Index (30m, 15m, 1h, 1d)")
+    safe_print("    [2] Scan Built-in NIFTY 50 Pool for SMC Setups (30m default)")
+    safe_print("    [3] Scan Built-in NIFTY BANK Pool for SMC Setups (30m default)")
+    safe_print("")
+
+    try:
+        opt = input("  Select option (1-3, Default: 1): ").strip() or "1"
+        import nse_smc
+        if opt == "1":
+            sym = input("  Enter Symbol (e.g. RELIANCE, SBIN, NIFTY) [Default: RELIANCE]: ").strip().upper() or "RELIANCE"
+            tf = input("  Timeframe (5m, 15m, 30m, 1h, 1d) [Default: 30m]: ").strip().lower() or "30m"
+            mode = input("  Mode (present, historical) [Default: present]: ").strip().lower() or "present"
+            conf = input("  Activate Confluence Filter? (Y/n) [Default: Y]: ").strip().upper() != "N"
+            res = nse_smc.run_smc_analysis(sym, timeframe=tf, mode=mode, confluence=conf)
+            safe_print(nse_smc.format_smc_report(res))
+        elif opt in ("2", "3"):
+            pool = "nifty50" if opt == "2" else "niftybank"
+            tf = input("  Timeframe (30m, 15m, 1d) [Default: 30m]: ").strip().lower() or "30m"
+            filt = input("  Filter Stance (BUY, SELL, ALL) [Default: ALL]: ").strip().upper() or "ALL"
+            nse_smc.main(["--pool", pool, "--timeframe", tf, "--filter", filt])
+        else:
+            safe_print(ui.yellow("Invalid choice."))
+    except (KeyboardInterrupt, EOFError):
+        safe_print("\nCancelled.")
+    except Exception as exc:
+        safe_print(ui.red(f"Error executing SMC analysis: {exc}"))
+    input("\nPress Enter to return to menu...")
+
+
 def interactive_menu() -> None:
     """Interactive loop for user to choose actions in terminal."""
     ui = UI(color=None)
@@ -560,14 +606,15 @@ def interactive_menu() -> None:
         safe_print("    [4] Custom Trade Sizer & 2026 Risk Gate (All Segments: EQ, Intraday, Futures, Options)")
         safe_print("    [5] Live NSE Option Chain, Greeks & Max Pain Engine (PCR, Max Pain, Black-Scholes)")
         safe_print("    [6] Sector Rotation & Market Breadth Heatmap Scanner (Leaderboards & A/D Breadth)")
-        safe_print("    [7] Run Specific Single Skill Script (1-11)")
-        safe_print("    [8] Run TradingView Indicator Query with Custom Indicators")
-        safe_print("    [9] Print Command Line Reference & Cheat Sheet")
+        safe_print("    [7] Smart Money Concepts (LuxAlgo SMC) Scanner & Setup Analysis (50% EQ, OBs, FVGs)")
+        safe_print("    [8] Run Specific Single Skill Script (1-12)")
+        safe_print("    [9] Run TradingView Indicator Query with Custom Indicators")
+        safe_print("    [10] Print Command Line Reference & Cheat Sheet")
         safe_print("    [Q] Quit")
         safe_print("")
 
         try:
-            choice = input("  Select an option (1-9 or Q): ").strip().upper()
+            choice = input("  Select an option (1-10 or Q): ").strip().upper()
         except (KeyboardInterrupt, EOFError):
             safe_print("\nExiting.")
             break
@@ -622,7 +669,10 @@ def interactive_menu() -> None:
             input("\nPress Enter to return to menu...")
 
         elif choice == "7":
-            safe_print("\nSelect skill number to run (1-11):")
+            interactive_smc_analysis()
+
+        elif choice == "8":
+            safe_print(f"\nSelect skill number to run (1-{len(AVAILABLE_SKILLS)}):")
             for i, s in enumerate(AVAILABLE_SKILLS, 1):
                 safe_print(f"  [{i}] {s['name']} (`{s['script']}`)")
             try:
@@ -639,7 +689,7 @@ def interactive_menu() -> None:
                 safe_print(ui.red(f"Error: {exc}"))
             input("\nPress Enter to return to menu...")
 
-        elif choice == "8":
+        elif choice == "9":
             try:
                 sym = input("  Enter Symbol (e.g. SUZLON, NYKAA): ").strip().upper()
                 if not sym:
@@ -655,7 +705,7 @@ def interactive_menu() -> None:
                 safe_print(ui.red(f"Error: {exc}"))
             input("\nPress Enter to return to menu...")
 
-        elif choice == "9":
+        elif choice == "10":
             safe_print("\n" + ui.bold(ui.yellow("=" * 80)))
             safe_print(ui.bold(ui.yellow("   NSE/BSE HYBRID TRADER -- QUICK COMMAND REFERENCE")))
             safe_print(ui.bold(ui.yellow("=" * 80)))
